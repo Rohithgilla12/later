@@ -1,0 +1,504 @@
+/// Starts an MCP server only when a session first uses it.
+///
+/// `later npx -y some-server` goes where `npx -y some-server` was. It answers the opening questions and the lists
+/// of tools from what the server said before, and starts the server on the first real call. After that, every
+/// line passes through unchanged.
+namespace later;
+
+const BUF: u64 = 0x10000
+/// Reading pauses while this much is waiting to be sent, so a slow reader cannot fill the memory.
+const LIMIT: u64 = 0x100000
+const SECOND: u64 = 1000000000
+/// How long a server that was started only to learn its lists may sit unused.
+const SPARE: u64 = 10 * SECOND
+const OPEN_LIMIT: u64 = 60 * SECOND
+/// How long to let a new session settle before its old memory is checked against the server.
+const SETTLE: u64 = 2 * SECOND
+/// How long a server may take to end. Claude Code ends `later` by force 0.5 s after asking, so then it has to be quicker.
+const GRACE: u64 = 2 * SECOND
+const SHORT_GRACE: u64 = 350000000
+/// This clock stands still while the Mac sleeps, so waking up does not look like a server that stopped answering.
+const AWAKE_CLOCK: u32 = 8
+/// Our own questions are numbered from here. Some servers accept only whole numbers, and clients count from 0.
+const OUR_IDS: u64 = 1900000000
+
+/// Opening means that `later` is repeating the client's `initialize` to a server that started after it.
+@derive(Copy, Eq) enum Phase { Asleep, Opening, Awake }
+
+/// Who asked: the client, `later` repeating the opening, or `later` checking a list it gave from memory.
+@derive(Copy, Eq) enum Asker { Client, Open, Check }
+
+/// `learn` is false when the answer may come from a server that is no longer as good as new.
+struct Wait { id: Vec<u8>, asker: Asker, method: str, key: str, learn: bool, line: Vec<u8>, what: str, began: u64 }
+
+/// A newer client's standing request to hear about changes.
+struct Listen { id: Vec<u8>, line: Vec<u8>, key: str, acked: bool }
+
+/// The last answer the client got to one of the questions worth remembering.
+struct Given { method: str, key: str, line: Vec<u8>, body: Vec<u8> }
+
+struct Later {
+    args: Vec<str>
+    store: Store
+    name: str
+    named: bool
+    folder: str
+    scratch: u64
+    phase: Phase = .Asleep
+    child: Child = NOBODY
+    /// True once the client has used the server. It may then differ from a fresh one, so its lists are not worth remembering.
+    touched: bool = false
+    /// The server was opened by us, so the client's own `initialized` must not reach it as well.
+    replayed: bool = false
+    /// When the server was last heard, and when the client was.
+    since: u64 = 0
+    heard: u64 = 0
+    /// The client got answers that were due for a check.
+    stale: bool = false
+    next: u64 = OUR_IDS
+    version: str = ""
+    params: Vec<u8> = []
+    given: Vec<Given> = []
+    listens: Vec<Listen> = []
+    waits: Vec<Wait> = []
+    from_client: std.bytes.Bytes
+    to_client: std.bytes.Bytes
+    from_server: std.bytes.Bytes
+    to_server: std.bytes.Bytes
+    /// Held back until the server has finished opening.
+    queue: std.bytes.Bytes
+    /// The end of what the server wrote to its error output, to explain a crash.
+    last_words: std.bytes.Bytes
+    /// Process groups that were asked to end, and when to stop asking nicely.
+    ending: Vec<(i32, u64)> = []
+    closing: Option<u64> = .None
+    /// How far each input has been searched for the end of its line.
+    client_seen: u64 = 0
+    server_seen: u64 = 0
+}
+
+fn Later.reply(mut l: Later, line: [u8]) { l.to_client.push_bytes(line) }
+
+fn Later.send(mut l: Later, line: [u8]) {
+    if l.phase == .Opening { l.queue.push_bytes(line) } else { l.to_server.push_bytes(line) }
+}
+
+fn Later.show(l: Later) needs { std.sys.Fs, std.sys.Clock } {
+    l.store.show_live(l.name, l.folder, match l.phase { .Asleep => "waiting", .Opening => "starting", .Awake => "running" }, l.child.pid)
+}
+
+/// Sends a question of our own. The answer never reaches the client.
+fn Later.ask(mut l: Later, asker: Asker, method: str, key: str, line: [u8]) needs { C } {
+    let id = std.bytes.of_str("${l.next}")
+    l.next = l.next + 1
+    l.to_server.push_bytes(replaced(line, ["id"], id))
+    l.waits.push(Wait { id, asker, method: method.clone(), key: key.clone(), learn: true, line: [], what: "", began: C.clock_ns(AWAKE_CLOCK) })
+}
+
+/// Starts the server unless it is running. Returns what went wrong, or nothing.
+fn Later.wake(mut l: Later) -> str needs { C, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    if l.phase != .Asleep { return "" }
+    let (child, failed) = start(l.args, l.scratch)
+    if failed != 0 {
+        let why = if failed == 2 { "the command ${l.args[0]} was not found" } else { "error $failed" }
+        l.store.log("cannot start: $why")
+        return "${l.name} could not start: $why"
+    }
+    l.child = child
+    l.since = C.clock_ns(AWAKE_CLOCK)
+    l.touched = false
+    l.replayed = l.params.len() > 0
+    l.last_words.clear()
+    l.store.log("start pid ${child.pid}")
+    if l.replayed {
+        l.phase = .Opening
+        let line = joined([b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":", l.params, b"}\n"])
+        l.ask(.Open, "initialize", key_for(line, "initialize", l.version, l.folder), line)
+    } else {
+        l.opened()
+    }
+    l.show()
+    ""
+}
+
+/// The server is ready. It is first asked again for every list the client has, while it is still as good as new.
+fn Later.opened(mut l: Later) needs { C } {
+    l.phase = .Awake
+    if l.replayed { l.to_server.push_bytes(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n") }
+    for x in l.listens { l.to_server.push_bytes(x.line) }
+    for i in 0..l.given.len() {
+        let g = l.given[i].clone()
+        l.ask(.Check, g.method, g.key, g.line)
+    }
+    l.to_server.push_bytes(l.queue.view_of())
+    l.queue.clear()
+}
+
+fn Later.on_client(mut l: Later, move line: Vec<u8>) needs { C, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    if std.bytes.trim_ascii(line).len() == 0 { return }
+    line.push('\n')
+    let id = found(line, ["id"])
+    let method = text(line, ["method"])
+    l.heard = C.clock_ns(AWAKE_CLOCK)
+    if method == "" && id.len() == 0 {
+        // Not a single message: a batch, or something broken. Only the server can say what it makes of that.
+        let _ = l.wake()
+        l.touched = true
+        l.send(line)
+        return
+    }
+    if method == "" || id.len() == 0 {
+        if method == "notifications/initialized" && l.replayed { return }
+        if method == "notifications/cancelled" {
+            let gone = found(line, ["params", "requestId"])
+            l.listens.retain({ x => x.id != gone })
+            l.waits.retain({ w => w.id != gone })
+        }
+        // A sleeping server has nothing to cancel, answer, or be told. It hears the current state when it starts.
+        // An answer cannot wait for the opening to finish, because the opening may be waiting for that answer.
+        if l.phase == .Opening && method == "" { l.to_server.push_bytes(line) }
+        else if l.phase != .Asleep { l.send(line) }
+        return
+    }
+    let version = text(line, ["params", "_meta", VERSION])
+    if method == "initialize" {
+        l.params = found(line, ["params"])
+        l.version = text(line, ["params", "protocolVersion"])
+        l.given.clear()
+    }
+    if version == "" { version = l.version.clone() }
+    let key = key_for(line, method, version, l.folder)
+    if l.phase == .Asleep {
+        if method == "ping" { l.reply(answer(id, b"\"result\":{}")); return }
+        let (known, old) = l.store.recall(key)
+        if known.len() > 0 {
+            if method == "subscriptions/listen" {
+                l.reply(acknowledged(id, known))
+                l.listens.push(Listen { id, line, key, acked: true })
+                return
+            }
+            l.reply(answer(id, known))
+            // An older server is only asked to open the older way, so its refusal of the newer way is not checked.
+            if old && std.bytes.starts_with(known, b"\"result\"") { l.stale = true }
+            l.note_given(method, key, line, known)
+            return
+        }
+        // The client's own `initialize` goes to the server as it is, so there is nothing to repeat.
+        let params = if method == "initialize" { std.mem.take(mut l.params) } else { [] }
+        let failed = l.wake()
+        if method == "initialize" { l.params = params }
+        if failed != "" { l.reply(answer(id, refusal(-32000, failed))); return }
+    }
+    if key == "" && method != "ping" { l.touched = true }
+    l.send(line)
+    if method == "subscriptions/listen" { l.listens.push(Listen { id, line, key, acked: false }); return }
+    let what = if method == "tools/call" || method == "prompts/get" { "$method ${text(line, ["params", "name"])}" } else { method.clone() }
+    l.waits.push(Wait { id, asker: .Client, method, key, learn: !l.touched, line, what, began: C.clock_ns(AWAKE_CLOCK) })
+}
+
+/// Some older servers say nothing to the newer opening question. Once such a server has answered `initialize`,
+/// refuse that question on its behalf. An answer that still comes replaces the refusal.
+fn Later.settle_silence(l: Later) needs { std.sys.Fs } {
+    for w in l.waits { if w.method == "server/discover" { l.store.remember(w.key, refusal(-32601, "Method not found")) } }
+}
+
+/// True while somebody waits for an answer that is likely to come.
+fn Later.busy(l: Later) -> bool {
+    for w in l.waits { if w.method != "server/discover" { return true } }
+    for x in l.listens { if !x.acked { return true } }
+    false
+}
+
+/// Keeps the newest answer to each question, so that every later start can check them.
+fn Later.note_given(mut l: Later, method: str, key: str, line: [u8], body: [u8]) {
+    if key == "" || method == "initialize" { return }
+    l.given.retain({ g => g.key != key })
+    l.given.push(Given { method: method.clone(), key: key.clone(), line: line.to_vec(), body: body.to_vec() })
+}
+
+fn acknowledged(id: [u8], honoured: [u8]) -> Vec<u8> {
+    joined([
+        b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{", quoted(SUBSCRIPTION), b":", id,
+        b"},\"notifications\":", honoured, b"}}\n",
+    ])
+}
+
+/// Tells the client that a list it got from memory has changed.
+fn Later.tell(mut l: Later, method: str) {
+    let what = change_note(method)
+    if what == "" { return }
+    if l.params.len() > 0 { l.reply(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/$what/list_changed\"}\n")) }
+    else {
+        for x in l.listens {
+            if found(x.line, ["params", "notifications", "${what}ListChanged"]) != b"true".to_vec() { continue }
+            l.to_client.push_bytes(joined([
+                std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/$what/list_changed\",\"params\":{\"_meta\":{"),
+                quoted(SUBSCRIPTION), b":", x.id, b"}}}\n",
+            ]))
+        }
+    }
+}
+
+fn Later.on_server(mut l: Later, move line: Vec<u8>) needs { C, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    if std.bytes.trim_ascii(line).len() == 0 { return }
+    line.push('\n')
+    let id = found(line, ["id"])
+    let method = text(line, ["method"])
+    if method != "" {
+        if method == "notifications/subscriptions/acknowledged" {
+            let whose = found(line, ["params", "_meta", SUBSCRIPTION])
+            for i in 0..l.listens.len() {
+                if l.listens[i].id != whose { continue }
+                if !l.touched { l.store.remember(l.listens[i].key, found(line, ["params", "notifications"])) }
+                if l.listens[i].acked { return }
+                l.listens[i].acked = true
+            }
+        }
+        if method.ends_with("/list_changed") {
+            // Answers on their way may be from before the change. The client asks again, and that answer counts.
+            for i in 0..l.waits.len() { if method == "notifications/${change_note(l.waits[i].method)}/list_changed" { l.waits[i].learn = false } }
+        }
+        l.reply(line)
+        return
+    }
+    let .Some(i) = l.waits.find_index({ w => w.id == id }) else {
+        l.listens.retain({ x => x.id != id })
+        l.reply(line)
+        return
+    }
+    let w = try { l.waits.remove(i)? } catch { _ => return }
+    let body = lasting(w.method, line)
+    if w.asker == .Client {
+        l.reply(line)
+        l.learn(w, body, line)
+        if body.len() > 0 { l.note_given(w.method, w.key, w.line, body) }
+        if w.method == "initialize" { l.settle_silence() }
+        if w.key == "" && w.method != "ping" {
+            let bad = has(line, ["error"]) || (std.bytes.to_str(found(line, ["result", "isError"])) ?? "") == "true"
+            l.store.log("${w.what} ${(C.clock_ns(AWAKE_CLOCK) - w.began) / 1000000} ms ${if bad { "failed" } else { "ok" }}")
+        }
+        return
+    }
+    if w.asker == .Open {
+        if !has(line, ["result"]) { l.stopped("it refused to open", text(line, ["error", "message"])); return }
+        l.learn(w, body, line)
+        l.opened()
+        l.show()
+        return
+    }
+    if w.learn && body.len() == 0 { l.store.forget(w.key) }
+    l.learn(w, body, line)
+    for i in 0..l.given.len() {
+        if l.given[i].key != w.key || l.given[i].body == body { continue }
+        l.given[i].body = body
+        l.store.log("${w.method} changed")
+        l.tell(w.method)
+        return
+    }
+}
+
+fn Later.learn(mut l: Later, w: Wait, body: [u8], line: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    if !w.learn || w.key == "" || body.len() == 0 { return }
+    l.store.remember(w.key, body)
+    if l.named || (w.method != "initialize" && w.method != "server/discover") { return }
+    let name = text(line, ["result", "serverInfo", "name"])
+    if name == "" { name = text(line, ["result", "_meta", "io.modelcontextprotocol/serverInfo", "name"]) }
+    if name != "" && name != l.name { l.name = name; l.store.remember("name", std.bytes.of_str(l.name)); l.show() }
+}
+
+/// Asks the server and everything it started to end, without waiting for that.
+fn Later.let_go(mut l: Later, grace: u64) needs { C } {
+    for fd in [l.child.to, l.child.from, l.child.err] { if fd >= 0 { let _ = C.close(fd) } }
+    if l.child.pid > 0 {
+        let _ = C.kill(-l.child.pid, SIGTERM)
+        l.ending.push((l.child.pid, C.clock_ns(AWAKE_CLOCK) + grace))
+    }
+    l.child = NOBODY
+    l.phase = .Asleep
+    l.from_server.clear()
+    l.server_seen = 0
+    l.to_server.clear()
+    l.queue.clear()
+}
+
+/// The server is gone or useless. Whoever still waits for an answer hears why, and the next call starts a new one.
+/// `detail` may hold anything the server said, so it is for the client only and never for the log.
+fn Later.stopped(mut l: Later, why: str, detail: str) needs { C, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+    for _ in 0..16 {
+        let before = l.last_words.len()
+        if l.child.err < 0 || !fill(l.child.err, mut buf, mut l.last_words) || l.last_words.len() == before { break }
+    }
+    l.trim_last_words()
+    let said = std.bytes.Bytes.from_vec(std.bytes.trim_ascii(l.last_words.view_of()).to_vec()).into_str_lossy()
+    l.store.log("stopped: $why")
+    let message = "${l.name} stopped: $why"
+    if detail != "" { message = "$message: $detail" }
+    if said != "" { message = "$message. Its last output was: $said" }
+    l.let_go(GRACE)
+    let waits = std.mem.take(mut l.waits)
+    for w in waits { if w.asker == .Client { l.reply(answer(w.id, refusal(-32000, message))) } }
+    for x in l.listens { if !x.acked { l.to_client.push_bytes(answer(x.id, refusal(-32000, message))) } }
+    l.listens.retain({ x => x.acked })
+    l.show()
+}
+
+fn Later.trim_last_words(mut l: Later) { if l.last_words.len() > 2000 { l.last_words.consume(l.last_words.len() - 2000) } }
+
+/// How the server ended. It closes its output a moment before it is really gone.
+fn Later.ending_of(l: Later) -> str needs { C, std.Unsafe } {
+    for _ in 0..20 {
+        if C.waitpid(l.child.pid, l.scratch, 1) == l.child.pid {
+            let status = peek32(l.scratch)
+            return if status & 0x7f == 0 { "it ended with exit code ${(status >> 8) & 0xff}" } else { "it was ended by signal ${status & 0x7f}" }
+        }
+        let _ = C.poll(0, 0, 10)
+    }
+    "it closed its output"
+}
+
+/// Forgets process groups that have ended, and forces those that did not end in time.
+fn Later.reap(mut l: Later) needs { C } {
+    let now = C.clock_ns(AWAKE_CLOCK)
+    for (pid, by) in l.ending {
+        while C.waitpid(-pid, 0, 1) > 0 { }
+        if now > by { let _ = C.kill(-pid, SIGKILL) }
+    }
+    l.ending.retain({ e => C.kill(-e.0, 0) == 0 })
+}
+
+/// Ends everything. The client has gone or asked for it.
+fn Later.finish(mut l: Later, grace: u64) needs { C, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    if l.child.pid > 0 { l.store.log("the session ended"); l.let_go(grace) }
+    let by = C.clock_ns(AWAKE_CLOCK) + grace
+    for i in 0..l.ending.len() { l.ending[i].1 = std.num.min(l.ending[i].1, by) }
+    l.store.end_live()
+    let _ = flush(1, mut l.to_client)
+    l.reap()
+    while l.ending.len() > 0 { let _ = C.poll(0, 0, 10); l.reap() }
+    C.exit(0)
+}
+
+fn take_line(mut rx: std.bytes.Bytes, mut seen: u64) -> Option<Vec<u8>> {
+    let end = std.bytes.find_byte(rx.view_of(), seen, rx.len(), '\n')
+    if end == rx.len() { seen = end; return .None }
+    seen = 0
+    let line = rx.view_of()[..end].to_vec()
+    rx.consume(end + 1)
+    if rx.is_empty() && rx.cap() > LIMIT { rx = std.bytes.Bytes.with_capacity(256) }
+    .Some(move line)
+}
+
+/// Repeats the server's error output on our own, and drops what would have to wait. Our error output may be shared
+/// with the client, so it is not switched to non-blocking.
+fn pass_on(bytes: [u8], poll_at: u64) needs { C, std.Unsafe } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        want(poll_at, 0, 2, 4)
+        let _ = C.poll(poll_at, 1, 0)
+        if peek32(poll_at + 4) >> 16 != 4 { return }
+        let n = C.put(2, bytes[at..std.num.min(at + 512, bytes.len())])
+        if n <= 0 { return }
+        at = at + n.to_u64()
+    }
+}
+
+fn want(polls: u64, i: u64, fd: i32, events: u32) needs { std.Unsafe } {
+    poke32(polls + i * 8, fd.to_u32())
+    poke32(polls + i * 8 + 4, events)
+}
+
+fn happened(polls: u64, i: u64) -> bool needs { std.Unsafe } { peek32(polls + i * 8 + 4) >> 16 != 0 }
+
+fn Later.run(mut l: Later) needs { C, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let quit = end_requests(l.scratch)
+    let echo = fresh(0x4000)
+    let buf: Vec<u8> = Vec.filled<u8>(BUF, 0)
+    let polls = fresh(0x4000)
+    no_wait(1)
+    l.show()
+    while true {
+        if l.closing is .Some(when) {
+            let now = C.clock_ns(AWAKE_CLOCK)
+            let patience = if l.busy() || !l.to_client.is_empty() { 30 * SECOND } else { 2 * SECOND }
+            if l.phase == .Asleep && l.to_client.is_empty() || now > when + patience { l.finish(GRACE) }
+            if l.phase == .Awake && l.to_server.is_empty() && l.child.to >= 0 { let _ = C.close(l.child.to); l.child.to = -1 }
+        }
+        let waiting = l.to_server.len() + l.queue.len()
+        let room = l.to_client.len() < LIMIT
+        want(polls, 0, if l.closing is .Some(_) || waiting > LIMIT || !room { -1 } else { 0 }, 1)
+        want(polls, 1, if l.to_client.is_empty() { -1 } else { 1 }, 4)
+        want(polls, 2, quit, 1)
+        want(polls, 3, if l.to_server.is_empty() { -1 } else { l.child.to }, 4)
+        want(polls, 4, if room { l.child.from } else { -1 }, 1)
+        want(polls, 5, l.child.err, 1)
+        let ticking = l.phase == .Opening || (l.phase == .Awake && !l.touched) || l.stale || l.closing is .Some(_)
+        let _ = C.poll(polls, 6, if l.ending.len() > 0 { 50 } else if ticking { 1000 } else { -1 })
+
+        if happened(polls, 2) { l.finish(SHORT_GRACE) }
+        if happened(polls, 5) {
+            let before = l.last_words.len()
+            if !fill(l.child.err, mut buf, mut l.last_words) { let _ = C.close(l.child.err); l.child.err = -1 }
+            pass_on(l.last_words.view_of()[before..], echo)
+            l.trim_last_words()
+        }
+        if happened(polls, 0) {
+            if !fill(0, mut buf, mut l.from_client) { l.closing = .Some(C.clock_ns(AWAKE_CLOCK)) }
+            while take_line(mut l.from_client, mut l.client_seen) is .Some(line) { l.on_client(move line) }
+            if l.closing is .Some(_) && !l.from_client.is_empty() { l.on_client(l.from_client.view_of().to_vec()); l.from_client.clear() }
+        }
+        if happened(polls, 4) && l.child.from >= 0 {
+            l.since = C.clock_ns(AWAKE_CLOCK)
+            let open = fill(l.child.from, mut buf, mut l.from_server)
+            while l.phase != .Asleep {
+                let .Some(line) = take_line(mut l.from_server, mut l.server_seen) else { break }
+                l.on_server(move line)
+            }
+            if l.phase != .Asleep && !open { let why = l.ending_of(); l.stopped(why, "") }
+        }
+        if !l.to_server.is_empty() && l.child.to >= 0 && !flush(l.child.to, mut l.to_server) { l.to_server.clear() }
+        if !l.to_client.is_empty() && !flush(1, mut l.to_client) { l.finish(GRACE) }
+
+        let now = C.clock_ns(AWAKE_CLOCK)
+        if l.stale && (l.phase != .Asleep || now - l.heard > SETTLE) {
+            l.stale = false
+            if l.phase == .Asleep && l.closing is .None { l.store.log("checking what is remembered"); let _ = l.wake() }
+        }
+        // Read again, because starting the server took some time.
+        let quiet = C.clock_ns(AWAKE_CLOCK) - l.since
+        if l.phase == .Opening && quiet > OPEN_LIMIT { l.stopped("it did not answer for 60 seconds", "") }
+        if l.phase == .Awake && !l.touched && !l.busy() && quiet > SPARE && l.closing is .None {
+            l.store.log("stop, it was only needed for its lists")
+            l.let_go(GRACE)
+            l.show()
+        }
+        if l.ending.len() > 0 { l.reap() }
+    }
+}
+
+const USAGE: str = "usage: later [--as NAME] COMMAND [ARGUMENT...]   run an MCP server, started on its first use\n       later list                                 show what is running now"
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let root = root_folder()
+    provide { std.Unsafe } {
+        provide { C } {
+            if args.len() == 1 && args[0] == "list" { list_live(root); C.exit(0) }
+            let label = ""
+            if args.len() > 2 && args[0] == "--as" { label = args[1].clone(); args = args[2..].to_vec() }
+            if args.len() == 0 || args[0].starts_with("-") { say("$USAGE\n"); C.exit(2) }
+            let scratch = fresh(0x4000)
+            let folder = here(scratch)
+            let store = open_store(root, label, folder, args)
+            let known = std.sys.Fs.read_text("${store.folder()}/name") ?? ""
+            let name = if label != "" { label.clone() } else if known != "" { known } else { args[0].clone() }
+            let l = Later {
+                args, store, name, named: label != "", folder, scratch,
+                from_client: std.bytes.Bytes.with_capacity(4096), to_client: std.bytes.Bytes.with_capacity(256),
+                from_server: std.bytes.Bytes.with_capacity(256), to_server: std.bytes.Bytes.with_capacity(256),
+                queue: std.bytes.Bytes.with_capacity(256), last_words: std.bytes.Bytes.with_capacity(256),
+            }
+            l.run()
+        }
+    }
+}

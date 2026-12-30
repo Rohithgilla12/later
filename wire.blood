@@ -1,0 +1,116 @@
+/// Reading and building the JSON lines of the Model Context Protocol. Lines pass through as bytes, never re-encoded.
+namespace later;
+
+const VERSION: str = "io.modelcontextprotocol/protocolVersion"
+const SUBSCRIPTION: str = "io.modelcontextprotocol/subscriptionId"
+
+/// Where the value at `path` sits in `line`, as start and end.
+fn place(line: [u8], path: [str]) -> Option<(u64, u64)> {
+    let a: u64 = 0
+    let b = line.len()
+    for key in path {
+        let part = line[a..b]
+        let c = std.json.Cursor.new(part)
+        try {
+            let .Some(x) = c.opt_field(key)? else { return .None }
+            let n = x.raw()?.len()
+            let at = std.json.skip_ws(part, x.offset())
+            b = a + at + n
+            a = a + at
+        } catch { _ => return .None }
+    }
+    .Some((a, b))
+}
+
+fn found(line: [u8], path: [str]) -> Vec<u8> {
+    match place(line, path) { .Some((a, b)) => line[a..b].to_vec(), .None => [] }
+}
+
+fn has(line: [u8], path: [str]) -> bool { place(line, path) is .Some(_) }
+
+/// The string at `path`, or nothing.
+fn text(line: [u8], path: [str]) -> str {
+    let raw = found(line, path)
+    if raw.len() < 2 || raw[0] != '"' { return "" }
+    let at: u64 = 0
+    std.json.get_str(raw, mut at) ?? ""
+}
+
+fn replaced(line: [u8], path: [str], new: [u8]) -> Vec<u8> {
+    let .Some((a, b)) = place(line, path) else { return line.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(line.len() + new.len())
+    out.push_bytes(line[..a])
+    out.push_bytes(new)
+    out.push_bytes(line[b..])
+    out
+}
+
+fn joined(parts: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+fn quoted(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut out, s)
+    out.into_vec()
+}
+
+/// An answer to `id`. The body is `"result":...` or `"error":...`, which is also how answers are remembered.
+fn answer(id: [u8], body: [u8]) -> Vec<u8> { joined([b"{\"jsonrpc\":\"2.0\",\"id\":", id, b",", body, b"}\n"]) }
+
+fn refusal(code: i64, message: str) -> Vec<u8> {
+    joined([std.bytes.of_str("\"error\":{\"code\":$code,\"message\":"), quoted(message), b"}"])
+}
+
+/// The part of an answer worth remembering, or nothing when it must not be reused.
+fn lasting(method: str, line: [u8]) -> Vec<u8> {
+    let result = found(line, ["result"])
+    if result.len() > 0 {
+        if has(result, ["nextCursor"]) { return [] }
+        // Without tools nobody calls the server, so a wrong empty list would never be put right.
+        if method == "tools/list" && found(result, ["tools"]).len() < 3 { return [] }
+        let kind = text(result, ["resultType"])
+        if kind != "" && kind != "complete" { return [] }
+        return joined([b"\"result\":", result])
+    }
+    let code = std.bytes.to_str(found(line, ["error", "code"])) ?? ""
+    // An older server refuses this question with one of these codes, which tells the client to open the older way.
+    if method == "server/discover" && (code == "-32601" || code == "-32602" || code == "-32600") {
+        return joined([b"\"error\":", found(line, ["error"])])
+    }
+    []
+}
+
+/// The file that remembers the answer to this request, or nothing when it needs the real server.
+fn key_for(line: [u8], method: str, version: str, folder: str) -> str {
+    let extra = match method {
+        "initialize" | "server/discover" | "tools/list" | "prompts/list" => "",
+        "resources/list" | "resources/templates/list" => folder.clone(),
+        "subscriptions/listen" => {
+            if has(line, ["params", "notifications", "resourceSubscriptions"]) { return "" }
+            std.bytes.to_str(found(line, ["params", "notifications"])) ?? ""
+        }
+        _ => return "",
+    }
+    if has(line, ["params", "cursor"]) { return "" }
+    let out = ""
+    for b in std.bytes.of_str("$method@$version") {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '@' || b == '.'
+        out.push_byte(if plain { b } else { '-' })
+    }
+    if out.len() > 80 { return "" }
+    if extra != "" { out.push("@${std.hash.fnv1a(std.bytes.of_str(extra))}") }
+    out
+}
+
+/// The notification that tells a client to ask again for the list that `method` returns.
+fn change_note(method: str) -> str {
+    match method {
+        "tools/list" => "tools",
+        "prompts/list" => "prompts",
+        "resources/list" | "resources/templates/list" => "resources",
+        _ => "",
+    }
+}

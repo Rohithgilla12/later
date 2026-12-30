@@ -1,0 +1,16 @@
+{"rep": 0, "server": "playwright", "MB_before": 10.4, "MB_after": 180.6, "errors": 0}
+{"rep": 0, "server": "st", "MB_before": 8.5, "MB_after": 134.7, "errors": 0}
+{"rep": 0, "server": "kg", "MB_before": 8.5, "MB_after": 115.7, "errors": 0}
+{"rep": 0, "server": "yggdrasil", "MB_before": 8.5, "MB_after": 136.7, "errors": 0}
+{"rep": 0, "server": "rea", "MB_before": 8.5, "MB_after": 480.7, "errors": 0}
+{"rep": 1, "server": "playwright", "MB_before": 8.5, "MB_after": 179.7, "errors": 0}
+{"rep": 1, "server": "st", "MB_before": 8.5, "MB_after": 135.8, "errors": 0}
+{"rep": 1, "server": "kg", "MB_before": 8.5, "MB_after": 115.7, "errors": 0}
+{"rep": 1, "server": "yggdrasil", "MB_before": 8.5, "MB_after": 138.6, "errors": 0}
+{"rep": 1, "server": "rea", "MB_before": 10.4, "MB_after": 493.3, "errors": 0}
+{"rep": 2, "server": "playwright", "MB_before": 10.4, "MB_after": 184.7, "errors": 0}
+{"rep": 2, "server": "st", "MB_before": 10.4, "MB_after": 133.7, "errors": 0}
+{"rep": 2, "server": "kg", "MB_before": 8.5, "MB_after": 114.7, "errors": 0}
+{"rep": 2, "server": "yggdrasil", "MB_before": 8.5, "MB_after": 136.7, "errors": 0}
+{"rep": 2, "server": "rea", "MB_before": 10.4, "MB_after": 487.3, "errors": 0}
+{"errors": []}

@@ -1,0 +1,8 @@
+Package {
+    name: "later"
+    entry: "later.main"
+    caps: [.Env, .Fs, .Stdio, .Clock]
+    ffi: Ffi {
+        symbols: ["mmap", "read", "write", "fcntl", "close", "poll", "signal", "getcwd", "getpid", "pipe", "kill", "waitpid", "open", "clock_gettime_nsec_np", "posix_spawn*", "strlen", "_exit", "__error", "_NSGetEnviron", "kqueue", "kevent"]
+    }
+}

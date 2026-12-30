@@ -1,0 +1,141 @@
+/// The C calls that `later` makes, and the small helpers around them.
+namespace later;
+
+pub shareable extern service C {
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    fn get(fd: i32, mut buf: [u8]) -> i64 = "read"
+    fn put(fd: i32, bytes: [u8]) -> i64 = "write"
+    fn fcntl(fd: i32, cmd: i32, ...value: i32) -> i32 = "fcntl"
+    fn close(fd: i32) -> i32 = "close"
+    fn poll(fds: u64, n: u32, ms: i32) -> i32 = "poll"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn getcwd(buf: u64, n: u64) -> u64 = "getcwd"
+    fn getpid() -> i32 = "getpid"
+    fn pipe(fds: u64) -> i32 = "pipe"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn waitpid(pid: i32, status: u64, flags: i32) -> i32 = "waitpid"
+    fn clock_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+    fn kqueue() -> i32 = "kqueue"
+    fn kevent(kq: i32, changes: u64, n: i32, events: u64, m: i32, timeout: u64) -> i32 = "kevent"
+    fn spawn(pid: u64, path: std.ffi.CStr, actions: u64, attr: u64, argv: u64, envp: u64) -> i32 = "posix_spawnp"
+    fn attr_init(attr: u64) -> i32 = "posix_spawnattr_init"
+    fn attr_flags(attr: u64, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn attr_signals(attr: u64, set: u64) -> i32 = "posix_spawnattr_setsigdefault"
+    fn attr_end(attr: u64) -> i32 = "posix_spawnattr_destroy"
+    fn acts_init(acts: u64) -> i32 = "posix_spawn_file_actions_init"
+    fn acts_dup2(acts: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn acts_end(acts: u64) -> i32 = "posix_spawn_file_actions_destroy"
+    fn environ() -> u64 = "_NSGetEnviron"
+    fn strlen(at: u64) -> u64 = "strlen"
+    fn errno() -> u64 = "__error"
+    fn exit(code: i32) = "_exit"
+}
+
+const EINTR: u32 = 4
+const EAGAIN: u32 = 35
+const SIGHUP: i32 = 1
+const SIGINT: i32 = 2
+const SIGKILL: i32 = 9
+const SIGPIPE: i32 = 13
+const SIGTERM: i32 = 15
+
+fn say(s: str) needs { C } { let _ = C.put(2, std.bytes.of_str(s)) }
+fn die(what: str) needs { C } { say("later: $what\n"); C.exit(1) }
+
+fn peek(base: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(base + i * 8).read() }
+fn poke(base: u64, i: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(base + i * 8).write(v) }
+fn peek32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(at).read() }
+fn poke32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(v) }
+fn peek8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read() }
+
+fn fresh(n: u64) -> u64 needs { C } {
+    let at = C.mmap(0, n, 3, 0x1002, -1, 0)
+    if at == 0xffffffffffffffff { die("out of memory") }
+    at
+}
+
+fn here(scratch: u64) -> str needs { C, std.Unsafe } {
+    if C.getcwd(scratch, 4096) == 0 { return "/" }
+    let out: Vec<u8> = []
+    for i in 0..C.strlen(scratch) { out.push(peek8(scratch + i)) }
+    std.bytes.to_str(out) ?? "/"
+}
+
+/// Makes reads and writes on `fd` return at once instead of waiting.
+fn no_wait(fd: i32) needs { C } { let _ = C.fcntl(fd, 4, 4) }
+
+/// Sends what fits now and keeps the rest. Returns false when the other end has gone.
+fn flush(fd: i32, mut tx: std.bytes.Bytes) -> bool needs { C, std.Unsafe } {
+    let at: u64 = 0
+    while at < tx.len() {
+        let n = C.put(fd, tx.view_of()[at..])
+        if n > 0 { at = at + n.to_u64(); continue }
+        let why = peek32(C.errno())
+        if why == EINTR { continue }
+        if why != EAGAIN { return false }
+        break
+    }
+    tx.consume(at)
+    if tx.is_empty() && tx.cap() > 0x100000 { tx = std.bytes.Bytes.with_capacity(256) }
+    true
+}
+
+/// Reads what is there. Returns false when the other end has gone.
+fn fill(fd: i32, mut buf: Vec<u8>, mut rx: std.bytes.Bytes) -> bool needs { C, std.Unsafe } {
+    let n = C.get(fd, mut buf)
+    if n > 0 { rx.push_bytes(buf[..n.to_u64()]); return true }
+    if n == 0 { return false }
+    let why = peek32(C.errno())
+    why == EINTR || why == EAGAIN
+}
+
+/// A descriptor that becomes readable when somebody asks this process to end.
+fn end_requests(scratch: u64) -> i32 needs { C, std.Unsafe } {
+    let _ = C.signal(SIGPIPE, 1)
+    let signals = [SIGHUP, SIGINT, SIGTERM]
+    for i in 0..signals.len() {
+        let _ = C.signal(signals[i], 1)
+        poke(scratch, i * 4, signals[i].to_u64())
+        poke(scratch, i * 4 + 1, 0x1fffa)
+        poke(scratch, i * 4 + 2, 0)
+        poke(scratch, i * 4 + 3, 0)
+    }
+    let kq = C.kqueue()
+    let _ = C.kevent(kq, scratch, signals.len().to_i32(), 0, 0, 0)
+    kq
+}
+
+@derive(Copy) pub struct Child { pid: i32, to: i32, from: i32, err: i32 }
+
+const NOBODY: Child = Child { pid: 0, to: -1, from: -1, err: -1 }
+
+/// Starts a server in its own process group, so that launchers such as npx and their children end together.
+/// The second value is the error number, or 0.
+fn start(args: [str], scratch: u64) -> (Child, i32) needs { C, std.Unsafe } {
+    let m = scratch
+    let _ = C.attr_init(m)
+    // Ignored signals would stay ignored in the server, so all of them go back to their defaults.
+    poke32(m + 40, 0xffffffff)
+    let _ = C.attr_signals(m, m + 40)
+    let _ = C.attr_flags(m, 0x4006)
+    let _ = C.acts_init(m + 8)
+    for i in 0..3 { if C.pipe(m + 16 + i * 8) != 0 { return (NOBODY, peek32(C.errno()).to_i32()) } }
+    let theirs = [peek32(m + 16).to_i32(), peek32(m + 28).to_i32(), peek32(m + 36).to_i32()]
+    let child = Child { pid: 0, to: peek32(m + 20).to_i32(), from: peek32(m + 24).to_i32(), err: peek32(m + 32).to_i32() }
+    for i in 0..3 { let _ = C.acts_dup2(m + 8, theirs[i], i.to_i32()) }
+    let argv = fresh((args.len() + 1) * 8)
+    let failed = provide { std.mem.Arena } {
+        for i in 0..args.len() { poke(argv, i, (std.ffi.CStr.from_str(args[i]) ?? c"").as_ptr()) }
+        C.spawn(m + 48, std.ffi.CStr.from_str(args[0]) ?? c"", m + 8, m, argv, peek(C.environ(), 0))
+    }
+    let _ = C.acts_end(m + 8)
+    let _ = C.attr_end(m)
+    for i in 0..3 { let _ = C.close(theirs[i]) }
+    if failed != 0 {
+        for fd in [child.to, child.from, child.err] { let _ = C.close(fd) }
+        return (NOBODY, failed)
+    }
+    for fd in [child.to, child.from, child.err] { no_wait(fd) }
+    (Child { pid: peek32(m + 48).to_i32(), ..child }, 0)
+}

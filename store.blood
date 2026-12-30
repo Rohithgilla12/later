@@ -1,0 +1,100 @@
+/// What `later` keeps on disk. Nothing here may stop a server from working, so failures to write are ignored.
+///
+///     Later/servers/<id>/name          what the server calls itself
+///     Later/servers/<id>/<question>    a remembered answer
+///     Later/servers/<id>/log           what happened, without arguments or results
+///     Later/live/<pid>                 one file per running `later`
+///
+/// <id> comes from the command and its arguments, and from the folder when one of them is a file in it: `node server.js`
+/// is another server in another folder. None of this is written down, because it can hold passwords.
+namespace later;
+
+const DAY_NS: i64 = 86400000000000
+const WEEK_NS: i64 = 604800000000000
+const LOG_LIMIT: u64 = 0x100000
+
+struct Store { root: str, id: str, pid: i32 }
+
+fn root_folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("LATER_DIR") is .Some(d) { return d }
+    "${std.sys.Env.var_non_empty("HOME") ?? "/tmp"}/Library/Application Support/Later"
+}
+
+fn Store.folder(s: Store) -> str { "${s.root}/servers/${s.id}" }
+
+fn open_store(root: str, label: str, folder: str, args: [str]) -> Store needs { C, std.sys.Fs } {
+    let whole = std.hash.Fnv64.new()
+    whole.update(std.bytes.of_str(label))
+    let local = false
+    for a in args {
+        whole.update(b"\0")
+        whole.update(std.bytes.of_str(a))
+        if a != "" && !a.starts_with("/") && (std.sys.Fs.exists("$folder/$a") ?? false) { local = true }
+    }
+    if local { whole.update(b"\0\0"); whole.update(std.bytes.of_str(folder)) }
+    let s = Store { root: root.clone(), id: "${whole.finish()}", pid: C.getpid() }
+    // Only the user may look inside, whatever the files themselves allow.
+    let _ = try std.sys.Fs.create_dir_mode(root, 0x1c0)
+    let _ = try std.sys.Fs.make_dir_all(s.folder())
+    let _ = try std.sys.Fs.make_dir_all("${s.root}/live")
+    try { if std.sys.Fs.stat("${s.folder()}/log")?.len > LOG_LIMIT { std.sys.Fs.rename("${s.folder()}/log", "${s.folder()}/log.old")? } } catch { _ => {} }
+    s
+}
+
+/// The remembered answer, and whether it is time to check it.
+fn Store.recall(s: Store, key: str) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } {
+    if key == "" { return ([], false) }
+    let path = "${s.folder()}/$key"
+    try {
+        let age = std.time.wall_ns() - std.sys.Fs.stat(path)?.modified.ns
+        if age > WEEK_NS { return ([], false) }
+        (std.sys.Fs.read(path)?, age > DAY_NS)
+    } catch { _ => ([], false) }
+}
+
+fn Store.remember(s: Store, key: str, body: [u8]) needs { std.sys.Fs } {
+    if key != "" { let _ = try std.sys.Fs.write_atomic("${s.folder()}/$key", body) }
+}
+
+fn Store.forget(s: Store, key: str) needs { std.sys.Fs } {
+    if key != "" { let _ = try std.sys.Fs.remove("${s.folder()}/$key") }
+}
+
+fn Store.log(s: Store, line: str) needs { C, std.sys.Fs, std.sys.Clock } {
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    provide { std.mem.Arena } {
+        let fd = C.open(std.ffi.CStr.from_str("${s.folder()}/log") ?? c"/dev/null", 0x1000209, 0x180)
+        if fd >= 0 {
+            let _ = C.put(fd, std.bytes.of_str("$at ${s.pid} ${line.replace("\n", " ")}\n"))
+            let _ = C.close(fd)
+        }
+    }
+}
+
+fn Store.show_live(s: Store, name: str, folder: str, state: str, server: i32) needs { std.sys.Fs, std.sys.Clock } {
+    let out = joined([
+        b"{\"server\":", quoted(name), b",\"id\":", quoted(s.id), b",\"folder\":", quoted(folder), b",\"state\":", quoted(state),
+        std.bytes.of_str(",\"pid\":${s.pid},\"server_pid\":$server,\"since\":\"${std.time.format_rfc3339(std.sys.Clock.wall())}\"}\n"),
+    ])
+    let _ = try std.sys.Fs.write_atomic("${s.root}/live/${s.pid}", out)
+}
+
+fn Store.end_live(s: Store) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove("${s.root}/live/${s.pid}") }
+
+/// Prints what is running, and clears up after any `later` that was killed.
+fn list_live(root: str) needs { C, std.sys.Fs, std.sys.Stdio } {
+    let rows: Vec<str> = []
+    for f in std.sys.Fs.list("$root/live") ?? [] {
+        let path = "$root/live/${f.name}"
+        let pid = f.name.parse_i64() ?? 0
+        if pid <= 0 { continue }
+        if C.kill(pid.to_i32(), 0) != 0 { let _ = try std.sys.Fs.remove(path); continue }
+        let line = std.sys.Fs.read(path) ?? []
+        let server = std.bytes.to_str(found(line, ["server_pid"])) ?? "0"
+        rows.push("${text(line, ["server"])}\t${text(line, ["state"])}\t${if server == "0" { "-" } else { server }}\t${text(line, ["folder"])}")
+    }
+    rows.sort()
+    let out = "SERVER\tSTATE\tPID\tFOLDER\n"
+    for r in rows { out.push("$r\n") }
+    let _ = try std.sys.Stdio.write_out(out)
+}
